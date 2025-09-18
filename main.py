@@ -1,7 +1,7 @@
 import os
 import json
 import base64
-from typing import Dict
+from typing import Dict, Optional
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
@@ -11,7 +11,7 @@ from langchain.tools import tool
 from langchain_aws import ChatBedrock
 from langchain_aws.retrievers import AmazonKnowledgeBasesRetriever
 from langchain_core.prompts import PromptTemplate
-from langchain_core.output_parsers import StrOutputParser
+from langchain_core.output_parsers import StrOutputParser, JsonOutputParser
 from langchain import hub
 
 import boto3
@@ -34,62 +34,60 @@ llm = ChatBedrock(
     model_kwargs={"temperature": 0.3, "maxTokenCount": 512}, 
 )
 
+# --- helper function to filter by S3 folder ---
+def _filter_docs_by_source(retrieved_docs, source_type: Optional[str]):
+    if not source_type:
+        return retrieved_docs
+    filtered = []
+    for doc in retrieved_docs:
+        s3_uri = doc.metadata.get("location", {}).get("s3Uri", "")
+        if source_type == "textbook" and "textbook/" in s3_uri:
+            filtered.append(doc)
+        elif source_type == "exam_paper" and "exam_paper/" in s3_uri:
+            filtered.append(doc)
+    return filtered
+
+
 # --- 2. Define Agent Tools ---
 
 @tool
 def query_study_material(query: str) -> Dict:
     """
     Use this tool to answer general questions or explain topics.
-    It retrieves information from a knowledge base and can find relevant text, IMAGES, and resource metadata.
+    Based on both textbooks and exam papers.
     """
-    print(f"--- Calling Study Material Tool with query: {query} ---")
+    print(f"--- Calling Study Material Tool with query: {query} (textbook + exam_paper) ---")
 
     retriever = AmazonKnowledgeBasesRetriever(
         knowledge_base_id=KNOWLEDGE_BASE_ID,
-        retrieval_config={"vectorSearchConfiguration": {"numberOfResults": 4}},
+        retrieval_config={"vectorSearchConfiguration": {"numberOfResults": 5}},  # fetch a bit more
     )
     retrieved_docs = retriever.invoke(query)
 
+    # Use all docs (textbook + exam_paper), no filtering
     resources = []
-    image_url = None
-
     for doc in retrieved_docs:
         loc = doc.metadata.get("location", {})
-
-        s3_loc = loc.get("s3Location")
-        if s3_loc and "bucket" in s3_loc and "key" in s3_loc:
-            bucket = s3_loc["bucket"]
-            key = s3_loc["key"]
-            presigned = s3_client.generate_presigned_url(
-                "get_object", Params={"Bucket": bucket, "Key": key}, ExpiresIn=3600
-            )
-            if not image_url:
-                image_url = presigned
-            loc["presignedUrl"] = presigned
-
-        s3_uri = loc.get("s3Uri")
-        if s3_uri and s3_uri.startswith("s3://"):
-            parts = s3_uri.replace("s3://", "").split("/", 1)
-            if len(parts) == 2:
-                bucket, key = parts
-                presigned = s3_client.generate_presigned_url(
-                    "get_object", Params={"Bucket": bucket, "Key": key}, ExpiresIn=3600
-                )
-                if not image_url:
-                    image_url = presigned
-                loc["presignedUrl"] = presigned
-
+        s3_uri = loc.get("s3Uri", "Unknown")
         resources.append({
             "content": doc.page_content,
             "metadata": doc.metadata,
+            "s3Uri": s3_uri
         })
 
     text_context = "\n\n".join([doc.page_content for doc in retrieved_docs])
 
+    if not text_context:
+        return {
+            "agent": "study_material",
+            "response": {"text": "No relevant textbook or exam paper material found.", "resources": []}
+        }
+
     prompt_template = PromptTemplate(
         template=(
-            "Answer the user's question based on the following context.\n\n"
-            "Context:\n{context}\n\nQuestion: {question}"
+            "Answer the user's question based on the following textbook and exam paper context.\n\n"
+            "Context:\n{context}\n\nQuestion: {question}\n\n"
+            "IMPORTANT: Reply ONLY in English or Bahasa Melayu."
         ),
         input_variables=["context", "question"],
     )
@@ -99,62 +97,42 @@ def query_study_material(query: str) -> Dict:
 
     return {
         "agent": "study_material",
-        "response": {
-            "text": text_response,
-            "imageUrl": image_url,
-            "resources": resources,   
-        },
+        "response": {"text": text_response, "resources": resources},
     }
+
+
 
 
 @tool
 def create_quiz(subject: str) -> Dict:
-    """Use this tool when a user asks for a quiz, test, or questions on a specific subject using RAG from the knowledge base.
-    It also returns the source resources used to build the quiz."""
+    """Create a NEW exam-style quiz based on subject, using both textbook and exam paper context.
+    The quiz should always be exam-style but with rephrased/new questions.
+    """
     print(f"--- Calling Quiz Tool with subject: {subject} ---")
-    from langchain_core.output_parsers import JsonOutputParser
 
-    # 🔹 Step 1: Retrieve knowledge base docs
     retriever = AmazonKnowledgeBasesRetriever(
         knowledge_base_id=KNOWLEDGE_BASE_ID,
         retrieval_config={"vectorSearchConfiguration": {"numberOfResults": 4}},
     )
     retrieved_docs = retriever.invoke(subject)
 
-    if not retrieved_docs:
-        return {
-            "agent": "quiz_creator",
-            "response": {"error": "No study material found in knowledge base for this subject."},
-        }
-
-    # Collect text context and resource info
     context = "\n\n".join([doc.page_content for doc in retrieved_docs])
-    sources = []
-    for doc in retrieved_docs:
-        loc = doc.metadata.get("location", {})
 
-        # Try different location structures
-        if "s3Location" in loc:
-            sources.append(f"s3://{loc['s3Location'].get('bucket')}/{loc['s3Location'].get('key')}")
-        elif "s3Uri" in loc:
-            sources.append(loc["s3Uri"])
-        elif "url" in loc:
-            sources.append(loc["url"])
-        else:
-            sources.append(doc.metadata.get("source", "Unknown source"))
+    if not context:
+        return {"agent": "quiz_creator", "response": {"error": "No relevant material found."}}
 
-    # 🔹 Step 2: Build quiz prompt with context
     parser = JsonOutputParser()
     prompt = PromptTemplate(
         template=(
-            "You are a helpful quiz generator.\n\n"
-            "Study Material:\n{context}\n\n"
-            "Task: Create a 3-question multiple-choice quiz strictly based on the study material above "
-            "about the subject: {subject}.\n\n"
+            "You are a quiz generator.\n\n"
+            "Reference material (from textbooks and exam papers):\n{context}\n\n"
+            "Task: Create a 3-question multiple-choice quiz for subject: {subject}.\n\n"
             "Rules:\n"
+            "- Always mimic EXAM STYLE (formal, testing knowledge).\n"
+            "- Do NOT copy directly; rephrase into NEW questions.\n"
             "- Each question must have 4 options (A–D).\n"
             "- Clearly indicate the correct answer.\n"
-            "- Return ONLY a valid JSON object.\n\n"
+            "- Return ONLY valid JSON.\n\n"
             "{format_instructions}"
         ),
         input_variables=["context", "subject"],
@@ -162,18 +140,9 @@ def create_quiz(subject: str) -> Dict:
     )
 
     quiz_chain = prompt | llm | parser
-    response = quiz_chain.invoke({"context": context, "subject": subject})
+    quiz = quiz_chain.invoke({"context": context, "subject": subject})
 
-    return {
-        "agent": "quiz_creator",
-        "response": {
-            "quiz": response,
-            "sources": sources,   
-        },
-    }
-
-
-
+    return {"agent": "quiz_creator", "response": {"quiz": quiz}}
 
 
 @tool
@@ -212,8 +181,13 @@ class OrchestratorRequest(BaseModel):
 @app.post("/api/orchestrator")
 async def handle_orchestration(request: OrchestratorRequest):
     try:
-        response = agent_executor.invoke({"input": request.query})
+        instruction = (
+            "IMPORTANT: Reply ONLY in English or Bahasa Melayu.\n\n"
+            f"User query: {request.query}"
+        )
+        response = agent_executor.invoke({"input": instruction})
         return {"success": True, "output": response["output"]}
     except Exception as e:
-        print(f"An error occurred: {e}")  # ✅ log error for debugging
+        print(f"An error occurred: {e}")  
         raise HTTPException(status_code=500, detail=str(e))
+
